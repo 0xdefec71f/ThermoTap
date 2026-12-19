@@ -3,7 +3,15 @@
 #include <ESP8266WiFi.h>
 #include <AsyncMqttClient.h>
 #include <Servo.h>
-constexpr char FW_VERSION[] = "1.1.0";
+
+#define ENABLE_WEB_INTERFACE true
+#if ENABLE_WEB_INTERFACE
+    #include <ESPAsyncWebServer.h>
+    #include <ArduinoJson.h>
+    #include "dashboard.h"
+#endif
+
+constexpr char FW_VERSION[] = "1.2.0";
 #define LOG_EVENT(fmt, ...) Serial.printf("[%lu ms] " fmt "\r\n", millis(), ##__VA_ARGS__)
 
 constexpr char WIFI_SSID[] = "WiFi-SSID";
@@ -15,6 +23,8 @@ constexpr char MQTT_USER[] = "mqtt-user";
 constexpr char MQTT_PASS[] = "mqtt-password";
 constexpr char MQTT_ID[] = "ThermoTap";
 constexpr char MQTT_TOPIC[] = "thermotap/trigger";
+constexpr char MQTT_ALIVE_TOPIC[] = "thermotap/status/alive";
+constexpr uint16_t MQTT_KEEPALIVE_SECONDS = 20;
 constexpr char MQTT_TRIGGER_RESET[] = "false";
 constexpr uint32_t MQTT_RETRY_MS = 5000;
 constexpr uint32_t MQTT_TIMEOUT_MS = 15000;
@@ -102,13 +112,18 @@ bool publishDeviceInfo() {
         && publishRetained("thermotap/status/fw_version", FW_VERSION);
 }
 
-bool publishStatus() {
+String formattedUptime() {
     const unsigned long seconds = micros64() / 1000000ULL;
     char uptime[20];
     snprintf(uptime, sizeof(uptime), "%luT%02lu:%02lu:%02lu",
              seconds / 86400, seconds / 3600 % 24, seconds / 60 % 60, seconds % 60);
+    return String(uptime);
+}
+
+bool publishStatus() {
     if (!publishRetained("thermotap/status/rssi", String(WiFi.RSSI()).c_str())
-        || !publishRetained("thermotap/status/uptime", uptime)) {
+        || !publishRetained("thermotap/status/uptime", formattedUptime().c_str())
+        || !publishRetained(MQTT_ALIVE_TOPIC, "true")) {
         return false;
     }
     lastStatusMs = millis();
@@ -171,6 +186,12 @@ void updateServo() {
     }
 }
 
+bool triggerButtons() {
+    if (activeStep) return false;
+    startServo(buttonSequence);
+    return true;
+}
+
 bool isTrigger(const char* payload, size_t length) {
     return (length == 4 && strncasecmp(payload, "true", 4) == 0) ||
            (length == 2 && strncasecmp(payload, "on", 2) == 0) ||
@@ -186,12 +207,11 @@ void onMessage(char* topic, char* payload, AsyncMqttClientMessageProperties prop
     const char* result;
     if (properties.retain) result = "ignored: retained";
     else if (properties.dup) result = "ignored: duplicate";
-    else if (activeStep) result = "ignored: busy";
     else if (mqttState != MqttState::Online || millis() - mqttStateSince < MQTT_TRIGGER_GUARD_MS)
         result = "ignored: connecting";
+    else if (!triggerButtons()) result = "ignored: busy";
     else {
         LOG_EVENT("MQTT trigger %.*s: accepted", int(length), payload);
-        startServo(buttonSequence);
         return;
     }
     LOG_EVENT("MQTT trigger %.*s: %s", int(length), payload, result);
@@ -215,6 +235,48 @@ void onMqttConnect(bool) {
     }
 }
 
+#if ENABLE_WEB_INTERFACE
+AsyncWebServer web(80);
+void startWeb() {
+    web.on("/", HTTP_GET, [](AsyncWebServerRequest* req) {
+        auto* res = req->beginResponse(200, "text/html; charset=utf-8",
+            reinterpret_cast<const uint8_t*>(DASHBOARD), sizeof(DASHBOARD) - 1);
+        res->addHeader("Cache-Control", "no-store");
+        res->addHeader("X-Frame-Options", "DENY");
+        req->send(res);
+    });
+    web.on("/api/status", HTTP_GET, [](AsyncWebServerRequest* req) {
+        JsonDocument status;
+        status["ip"] = WiFi.localIP().toString();
+        status["mac"] = WiFi.macAddress();
+        status["rssi"] = WiFi.RSSI();
+        status["fw_version"] = FW_VERSION;
+        status["restart_reason"] = ESP.getResetReason();
+        status["uptime"] = formattedUptime();
+        status["mqtt_host"] = String(MQTT_HOST) + ":" + String(MQTT_PORT);
+        status["alive"] = mqtt.connected();
+        status["wifi"] = WiFi.status() == WL_CONNECTED;
+        status["servo"] = activeStep ? servoAction : "idle";
+        status["trigger"] = buttonSequenceRunning;
+        auto* res = req->beginResponseStream("application/json");
+        res->addHeader("Cache-Control", "no-store");
+        serializeJson(status, *res);
+        req->send(res);
+    });
+    web.on("/api/trigger", HTTP_POST, [](AsyncWebServerRequest* req) {
+        // A cross-origin HTML form cannot supply this header. Do not enable CORS.
+        if (req->header("X-ThermoTap") != "trigger") {
+            req->send(403);
+            return;
+        }
+        const bool accepted = triggerButtons();
+        LOG_EVENT("Web trigger: %s", accepted ? "accepted" : "busy");
+        req->send(accepted ? 202 : 409, "text/plain", accepted ? "Accepted" : "Busy");
+    });
+    web.begin();
+}
+#endif
+
 void setup() {
     Serial.begin(115200);
     LOG_EVENT("ThermoTap FW %s, reset: %s", FW_VERSION, ESP.getResetReason().c_str());
@@ -231,6 +293,8 @@ void setup() {
     mqtt.setServer(MQTT_HOST, MQTT_PORT);
     mqtt.setClientId(MQTT_ID);
     mqtt.setCleanSession(true);
+    mqtt.setKeepAlive(MQTT_KEEPALIVE_SECONDS);
+    mqtt.setWill(MQTT_ALIVE_TOPIC, 0, true, "false");
     if (MQTT_USER[0]) mqtt.setCredentials(MQTT_USER, MQTT_PASS);
     mqtt.onConnect(onMqttConnect);
     mqtt.onSubscribe([](uint16_t id, uint8_t qos) {
@@ -252,6 +316,14 @@ void setup() {
 void loop() {
     const bool online = WiFi.status() == WL_CONNECTED;
     if (online && !wifiConnected) {
+#if ENABLE_WEB_INTERFACE
+        static bool webStarted = false;
+        if (!webStarted) {
+            startWeb();
+            webStarted = true;
+        }
+        LOG_EVENT("Web: http://%s/", WiFi.localIP().toString().c_str());
+#endif
         connectedAt = millis();
         LOG_EVENT("WiFi connected, IP %s, RSSI %ld dBm",
                   WiFi.localIP().toString().c_str(), long(WiFi.RSSI()));
